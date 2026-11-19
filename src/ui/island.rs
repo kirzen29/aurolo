@@ -112,6 +112,10 @@ pub struct Island {
     timer_total: f32,
     timer_label: String,
     stopwatch: Option<Instant>,
+    /// Timer dial: chosen step (see `dial_minutes`), its eased position, and a drag in progress.
+    dial_idx: i32,
+    dial_pos: f32,
+    dial_drag: Option<(f32, i32, bool)>,
     pub focus: bool,
     shelf: Vec<PathBuf>,
     social_seen: std::collections::HashMap<String, Instant>,
@@ -157,6 +161,9 @@ impl Island {
             timer_total: 0.0,
             timer_label: String::new(),
             stopwatch: None,
+            dial_idx: 9,
+            dial_pos: 9.0,
+            dial_drag: None,
             focus: false,
             shelf: vec![],
             social_seen: Default::default(),
@@ -1203,6 +1210,74 @@ impl Island {
         }
     }
 
+    /// Vertical number dial for the timer length. Scroll or drag up/down to pick the
+    /// minutes; tap the highlighted middle number to start. Returns true on start.
+    fn timer_dial(&mut self, f: &mut Frame, input: &Input, cx: f32, cy: f32, a: f32, accent: Rgba) -> bool {
+        const ROW: f32 = 26.0;
+        let n = DIAL_STEPS as i32;
+        let area = [cx - 48.0, cy - 58.0, 96.0, 116.0];
+        let band = [cx - 42.0, cy - 16.0, 84.0, 32.0];
+        let mut start = false;
+
+        if input.over(area) && input.scroll.abs() > 0.01 {
+            let steps = input.scroll.signum() as i32 * input.scroll.abs().ceil().max(1.0) as i32;
+            self.dial_idx = (self.dial_idx + steps).clamp(0, n - 1);
+        }
+        if input.pressed && input.over(area) {
+            if let Some((_, my)) = input.mouse {
+                self.dial_drag = Some((my, self.dial_idx, false));
+            }
+        }
+        if let Some((y0, i0, moved)) = self.dial_drag {
+            let my = input.mouse.map(|m| m.1).unwrap_or(y0);
+            let dy = y0 - my; // drag up = more minutes
+            let moved = moved || dy.abs() > 4.0;
+            self.dial_drag = Some((y0, i0, moved));
+            if moved {
+                self.dial_pos = (i0 as f32 + dy / ROW).clamp(0.0, (n - 1) as f32);
+                self.dial_idx = self.dial_pos.round() as i32;
+            }
+            if input.released || !input.down {
+                if !moved && input.over(band) {
+                    start = true;
+                }
+                self.dial_drag = None;
+            }
+        }
+        if self.dial_drag.map(|d| !d.2).unwrap_or(true) {
+            self.dial_pos = approach(self.dial_pos, self.dial_idx as f32, 16.0, f.dt);
+        }
+
+        // drum
+        f.scene.shape(Shape::rect(area[0] + 4.0, area[1], area[2] - 8.0, area[3], 18.0, [1.0, 1.0, 1.0, 0.035 * a]));
+        let hot = input.over(band) && self.dial_drag.map(|d| !d.2).unwrap_or(true);
+        f.scene.shape(Shape::rect(band[0], band[1], band[2], band[3], 11.0, with_a(accent, (if hot { 0.26 } else { 0.15 }) * a)));
+        let base = self.dial_pos.round() as i32;
+        for k in -3..=3 {
+            let i = base + k;
+            if i < 0 || i >= n {
+                continue;
+            }
+            let d = i as f32 - self.dial_pos;
+            let dist = d.abs();
+            let fade = (1.0 - dist / 2.4).max(0.0);
+            if fade <= 0.0 {
+                continue;
+            }
+            let size = lerp(22.0, 13.0, (dist / 2.0).min(1.0));
+            let yy = cy - d * ROW; // bigger numbers sit above
+            let col = if dist < 0.5 { with_a(WHITE, a) } else { with_a(WHITE, 0.55 * fade * a) };
+            let t = Text::new(dial_minutes(i).to_string(), cx - 6.0, yy - size * 0.62, size, col)
+                .center()
+                .weight(if dist < 0.5 { 650 } else { 500 })
+                .family(Family::Display);
+            f.scene.text(t);
+        }
+        let unit = if hot { "start" } else { "min" };
+        f.scene.text(Text::new(unit, cx + 34.0, cy - 6.0, 10.5, with_a(if hot { accent } else { WHITE }, (if hot { 1.0 } else { 0.5 }) * a)).right().weight(600));
+        start
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn tab_tools(&mut self, f: &mut Frame, input: &Input, shared: &Shared, pal: &Palette, area: [f32; 4], a: f32, cfg: &Config) {
         let [x, y, w, h] = area;
@@ -1220,16 +1295,26 @@ impl Island {
         // ---- Timer
         let r = card(f, 0, "Timer", ic::TIMER);
         let (ccx, ccy) = (r[0] + cw / 2.0, y + 92.0);
-        let (txt, frac) = if let Some(rem) = self.timer_remaining() {
-            (fmt_time(rem as f64), rem / self.timer_total.max(1.0))
-        } else if let Some(sw) = self.stopwatch {
-            (fmt_time(sw.elapsed().as_secs_f64()), (sw.elapsed().as_secs_f32() % 60.0) / 60.0)
+        let idle = self.timer_end.is_none() && self.stopwatch.is_none();
+        if idle {
+            // vertical dial: scroll or drag the numbers up/down, tap the middle one to start
+            if self.timer_dial(f, input, ccx, ccy, a, orange) {
+                let mins = dial_minutes(self.dial_idx);
+                self.start_timer(mins as f32, "Timer");
+            }
         } else {
-            ("0:00".into(), 0.0)
-        };
-        f.scene.shape(Shape::arc(ccx, ccy, 48.0, 5.0, 1.0, [1.0, 1.0, 1.0, 0.07 * a]));
-        f.scene.glow_shape(Shape::arc(ccx, ccy, 48.0, 5.0, frac, with_a(orange, a)));
-        f.scene.text(Text::new(txt, ccx, ccy - 13.0, 22.0, with_a(WHITE, a)).center().weight(600).family(Family::Display));
+            self.dial_drag = None;
+            let (txt, frac) = if let Some(rem) = self.timer_remaining() {
+                (fmt_time(rem as f64), rem / self.timer_total.max(1.0))
+            } else if let Some(sw) = self.stopwatch {
+                (fmt_time(sw.elapsed().as_secs_f64()), (sw.elapsed().as_secs_f32() % 60.0) / 60.0)
+            } else {
+                ("0:00".into(), 0.0)
+            };
+            f.scene.shape(Shape::arc(ccx, ccy, 48.0, 5.0, 1.0, [1.0, 1.0, 1.0, 0.07 * a]));
+            f.scene.glow_shape(Shape::arc(ccx, ccy, 48.0, 5.0, frac, with_a(orange, a)));
+            f.scene.text(Text::new(txt, ccx, ccy - 13.0, 22.0, with_a(WHITE, a)).center().weight(600).family(Family::Display));
+        }
         let mut bx = r[0] + 12.0;
         let mut by = y + 156.0;
         for (label, mins) in [("5m", 5.0), ("15m", 15.0), (if cfg.pomodoro_minutes == 25 { "25m" } else { "Focus" }, cfg.pomodoro_minutes as f32)] {
@@ -1628,6 +1713,18 @@ pub fn calc(s: &str) -> Option<f64> {
 #[allow(dead_code)]
 fn _unused(_: u64) -> String {
     fmt_bytes(0)
+}
+
+/// Timer dial steps: every minute up to an hour, then every 5 minutes up to 3 hours.
+const DIAL_STEPS: usize = 60 + 24;
+
+fn dial_minutes(idx: i32) -> u32 {
+    let i = idx.clamp(0, DIAL_STEPS as i32 - 1) as u32;
+    if i < 60 {
+        i + 1
+    } else {
+        60 + (i - 59) * 5
+    }
 }
 
 /// Glass colour when the wallpaper's colour isn't known (yet).
