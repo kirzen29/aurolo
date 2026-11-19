@@ -54,6 +54,7 @@ pub fn apply_cfg(cfg: &mut Config) {
             "drift" => Some(L::Drift),
             "banner" => Some(L::Banner),
             "pop" => Some(L::Pop),
+            "messages" => Some(L::Messages),
             _ => None,
         };
         if let Some(st) = st {
@@ -148,4 +149,46 @@ pub fn draw_backdrop(f: &mut Frame) {
         let a = 0.15 + crate::anim::hash01(i * 31 + 11) * 0.5;
         f.scene.shape(Shape::glow(x, y, 1.6 + crate::anim::hash01(i) * 1.6, with_a(WHITE, a), 2.0).additive());
     }
+}
+
+/// `AUROLO_DEMO_SONG=1`: a made-up song with word timings, looping, so lyric styles can be
+/// screenshotted without real music. Returns (media, lyrics, position).
+pub fn demo_song(media: &MediaState) -> Option<(MediaState, LyricsState, f64)> {
+    if !is_demo() || std::env::var("AUROLO_DEMO_SONG").is_err() {
+        return None;
+    }
+    use std::sync::OnceLock;
+    static START: OnceLock<Instant> = OnceLock::new();
+    const LINES: [(f64, &str); 9] = [
+        (1.0, "Late train humming through the city"),
+        (3.4, "Window lights like paper stars"),
+        (5.8, "I wrote your name in the fog again"),
+        (8.6, "Then watched it fade"),
+        (13.0, "Hold on, the night is young"),
+        (15.2, "Every song is ours tonight"),
+        (17.6, "Turn it up until the morning finds us"),
+        (20.6, "Still awake"),
+        (25.0, "Late train humming through the city"),
+    ];
+    let mut lines = vec![];
+    for (k, (t, text)) in LINES.iter().enumerate() {
+        let end = LINES.get(k + 1).map(|n| n.0 - 0.2).unwrap_or(t + 2.6).min(t + 2.6);
+        let ws: Vec<&str> = text.split_whitespace().collect();
+        let step = (end - t) * 0.8 / ws.len() as f64;
+        let words = ws
+            .iter()
+            .enumerate()
+            .map(|(j, w)| Word { t: t + j as f64 * step, end: t + (j + 1) as f64 * step, text: (*w).to_string() })
+            .collect();
+        lines.push(Line { t: *t, end, text: (*text).to_string(), words });
+    }
+    let pos = START.get_or_init(Instant::now).elapsed().as_secs_f64() % 28.0;
+    let mut m = media.clone();
+    m.active = true;
+    m.playing = true;
+    m.title = "Paper Stars".into();
+    m.artist = "Night Bus".into();
+    m.duration = 28.0;
+    let ly = LyricsState { track_id: 0xdead, status: LyricStatus::Synced, lines };
+    Some((m, ly, pos))
 }

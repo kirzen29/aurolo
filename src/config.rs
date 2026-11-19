@@ -11,11 +11,19 @@ pub enum LyricStyle {
     Banner,
     /// Words pop out one by one exactly as they're sung.
     Pop,
+    /// The song as a chat thread: a bubble per line, words typed in as they're sung.
+    Messages,
 }
 
 impl LyricStyle {
-    pub const ALL: [LyricStyle; 5] =
-        [LyricStyle::Constellation, LyricStyle::Karaoke, LyricStyle::Banner, LyricStyle::Pop, LyricStyle::Drift];
+    pub const ALL: [LyricStyle; 6] = [
+        LyricStyle::Constellation,
+        LyricStyle::Karaoke,
+        LyricStyle::Banner,
+        LyricStyle::Pop,
+        LyricStyle::Messages,
+        LyricStyle::Drift,
+    ];
     pub fn name(self) -> &'static str {
         match self {
             LyricStyle::Karaoke => "Karaoke",
@@ -23,6 +31,7 @@ impl LyricStyle {
             LyricStyle::Drift => "3D Drift",
             LyricStyle::Banner => "Banner",
             LyricStyle::Pop => "Pop",
+            LyricStyle::Messages => "Messages",
         }
     }
     pub fn next(self) -> Self {

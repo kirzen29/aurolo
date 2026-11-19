@@ -127,6 +127,8 @@ impl Fullscreen {
         let audio = shared.audio.lock().clone();
         let pal = media.palette();
         let pos = shared.lyric_pos() + 0.06;
+        let (media, ly, pos) = crate::demo::demo_song(&media).unwrap_or((media, ly, pos));
+        let pal = if crate::demo::is_demo() { media.palette() } else { pal };
         let (w, h) = (f.w, f.h);
         let mut action = FsAction::None;
 

@@ -84,6 +84,8 @@ impl LyricView {
             (LyricStyle::Banner, false) => (rect[3] * 0.17).clamp(13.0, 32.0),
             (LyricStyle::Pop, true) => (rect[3] * 0.078).clamp(30.0, 84.0),
             (LyricStyle::Pop, false) => (rect[3] * 0.25).clamp(16.0, 46.0),
+            (LyricStyle::Messages, true) => (rect[3] * 0.036).clamp(20.0, 40.0),
+            (LyricStyle::Messages, false) => (rect[3] * 0.10).clamp(11.0, 22.0),
         }
     }
 
@@ -218,6 +220,13 @@ impl LyricView {
             LyricStyle::Constellation => self.constellation(f, rect, ly, pal, audio, pos, big),
             LyricStyle::Drift => self.drift(f, rect, ly, media, pal, audio, pos, big),
             LyricStyle::Banner => self.banner(f, rect, ly, media, pal, audio, pos, big),
+            LyricStyle::Messages => {
+                if ly.status == LyricStatus::Plain {
+                    self.karaoke(f, rect, ly, media, pal, audio, pos, big)
+                } else {
+                    self.messages(f, rect, ly, media, pal, audio, pos, big)
+                }
+            }
             LyricStyle::Pop => {
                 if ly.status == LyricStatus::Plain {
                     // unsynced lyrics can't pop word-by-word; fall back to the scrolling list
@@ -639,6 +648,212 @@ impl LyricView {
                     self.dots(f, cx, cy, size * 0.9, prog, pal, audio);
                 }
             }
+        }
+    }
+
+    // --------------------------------------------------------------- messages
+
+    /// The song as a chat thread. Each line arrives as a bubble that springs in and grows
+    /// word by word as it's sung; older bubbles slide up and fade. The thread switches sides
+    /// on a pause or every few lines, and a "typing" bubble fills instrumental gaps.
+    #[allow(clippy::too_many_arguments)]
+    fn messages(
+        &mut self,
+        f: &mut Frame,
+        rect: [f32; 4],
+        ly: &LyricsState,
+        media: &MediaState,
+        pal: &Palette,
+        audio: &AudioState,
+        pos: f64,
+        big: bool,
+    ) {
+        let _ = (pal, audio);
+        let [x, y, w, h] = rect;
+        let size = self.font_size;
+        let pad_x = size * 0.62;
+        let pad_y = size * 0.34;
+        let lh = size * 1.22;
+        let col_w = if big { (w * 0.6).min(size * 32.0) } else { w - 8.0 };
+        let col_x = x + (w - col_w) / 2.0;
+        let max_text = (col_w * 0.78 - pad_x * 2.0).max(size * 4.0);
+        self.ensure_layouts(f, ly, size, max_text);
+        let clip = [x, y, x + w, y + h];
+        let n = ly.lines.len();
+        let posf = pos as f32;
+        const BLUE: Rgba = [0.05, 0.50, 1.0, 1.0];
+        const GREY: Rgba = [0.23, 0.23, 0.25, 1.0];
+
+        // ---- chat header: the artist as the contact
+        let mut top_limit = y;
+        if big && !self.minimal {
+            let side = (h * 0.065).clamp(40.0, 72.0);
+            let (hx, hy) = (x + w / 2.0, y + h * 0.06);
+            if let Some(art) = &media.art {
+                let (k, _) = f.ensure_art(art);
+                f.scene.image(ImageDraw::new(k, hx - side / 2.0, hy, side, side, side / 2.0));
+            } else {
+                f.scene.shape(Shape::rect(hx - side / 2.0, hy, side, side, side / 2.0, GREY));
+                f.icon(crate::ui::ic::MUSIC, hx, hy + side / 2.0, side * 0.4, with_a(WHITE, 0.8));
+            }
+            f.scene.layer();
+            let name = if media.artist.is_empty() { media.title.as_str() } else { media.artist.as_str() };
+            let t = f.fit(Text::new(name, hx, hy + side + 8.0, 15.0, with_a(WHITE, 0.85)).weight(600).center(), col_w);
+            f.scene.text(t);
+            top_limit = hy + side + 34.0;
+        }
+
+        let empty = |i: usize| ly.lines[i].text.trim().is_empty();
+        // which side each line sits on: flip on a pause or after three lines
+        let mut right = vec![false; n];
+        let (mut s, mut run, mut prev_end) = (false, 0, None::<f64>);
+        for (i, l) in ly.lines.iter().enumerate() {
+            if !empty(i) {
+                if let Some(pe) = prev_end {
+                    run += 1;
+                    if l.t - pe > 1.4 || run >= 3 {
+                        s = !s;
+                        run = 0;
+                    }
+                }
+                prev_end = Some(l.end);
+            }
+            right[i] = s;
+        }
+        let newest = (0..n).rev().find(|&i| !empty(i) && ly.lines[i].t - 0.05 <= pos);
+        let next = match newest {
+            Some(k) => (k + 1..n).find(|&i| !empty(i)),
+            None => (0..n).find(|&i| !empty(i)),
+        };
+
+        // ---- typing bubble in long gaps
+        let mut typing = 0.0f32;
+        if let Some(nx) = next {
+            let since = newest.map(|k| ly.lines[k].end as f32).unwrap_or(0.0);
+            let nt = ly.lines[nx].t as f32;
+            if nt - since > 1.6 {
+                typing = smooth(since + 0.3, since + 0.6, posf) * (1.0 - smooth(nt - 0.35, nt - 0.1, posf));
+            }
+        }
+        let anchor = y + h * if big { 0.72 } else { 0.9 };
+        let gap_same = size * 0.16;
+        let gap_switch = size * 0.55;
+        let mut bottom = anchor;
+        if typing > 0.001 {
+            let nx = next.unwrap();
+            let r = right[nx];
+            let (tw, th) = (size * 2.6, lh + pad_y * 2.0 - size * 0.1);
+            let e = ease_out_back(typing.min(1.0));
+            let (ox, oy) = (if r { col_x + col_w } else { col_x }, bottom);
+            let (bw, bh) = (tw * e, th * e);
+            let bx = if r { ox - bw } else { ox };
+            let col = if r { BLUE } else { GREY };
+            f.scene.shape(Shape::rect(bx, oy - bh, bw, bh, bh / 2.0, with_a(col, typing)));
+            for k in 0..3 {
+                let ph = (f.t * 5.0 - k as f32 * 0.7).sin() * 0.5 + 0.5;
+                let dr = size * 0.11 * e;
+                let dx = bx + bw / 2.0 + (k as f32 - 1.0) * size * 0.42 * e;
+                let dy = oy - bh / 2.0 - ph * size * 0.08;
+                f.scene.shape(Shape::rect(dx - dr, dy - dr, dr * 2.0, dr * 2.0, dr, with_a(WHITE, (0.45 + 0.45 * ph) * typing)));
+            }
+            bottom -= (th + gap_switch) * typing.min(1.0);
+        }
+
+        // ---- the thread, newest at the bottom
+        let Some(newest) = newest else { return };
+        let mut i = newest;
+        let mut newer_side: Option<bool> = next.filter(|_| typing > 0.001).map(|nx| right[nx]);
+        loop {
+            if !empty(i) {
+                let Some(lay) = self.layouts.get(&i) else { break };
+                let line = &ly.lines[i];
+                let r = right[i];
+                // rows: left edge and width of each wrapped row
+                let mut rows: Vec<(f32, f32)> = vec![]; // (row y, min x)
+                for wb in &lay.words {
+                    match rows.iter_mut().find(|q| (q.0 - wb.y).abs() < 0.5) {
+                        Some(q) => q.1 = q.1.min(wb.x),
+                        None => rows.push((wb.y, wb.x)),
+                    }
+                }
+                let rmin = |wb: &WordBox| rows.iter().find(|q| (q.0 - wb.y).abs() < 0.5).map(|q| q.1).unwrap_or(0.0);
+                let word_t = |j: usize| if line.words.is_empty() { line.t } else { line.words[j].t };
+                let reveal = |j: usize| ease_out_cubic(smooth(word_t(j) as f32 - 0.03, word_t(j) as f32 + 0.16, posf));
+                // the bubble grows to fit the words sung so far
+                let (mut tw, mut th) = (size * 0.9, lh);
+                let mut prev_right = 0.0;
+                let mut prev_row = f32::NAN;
+                for (j, wb) in lay.words.iter().enumerate() {
+                    if wb.y != prev_row {
+                        prev_right = 0.0;
+                        prev_row = wb.y;
+                    }
+                    let right_x = wb.x - rmin(wb) + wb.w;
+                    let e = reveal(j);
+                    if e > 0.0 {
+                        tw = tw.max(lerp(prev_right, right_x, e));
+                        th = th.max(lerp(wb.y, wb.y + lh, e));
+                    }
+                    prev_right = right_x;
+                }
+                let bw = tw + pad_x * 2.0;
+                let bh = th + pad_y * 2.0 - size * 0.1;
+                let ent = smooth(line.t as f32 - 0.05, line.t as f32 + 0.3, posf);
+                let gap = match newer_side {
+                    None => 0.0,
+                    Some(ns) if ns == r => gap_same,
+                    Some(_) => gap_switch,
+                };
+                let b = bottom - gap;
+                let top = b - bh;
+                if b < top_limit {
+                    break;
+                }
+                let fade = smooth(top_limit, top_limit + size * 2.5, top) * smooth(0.0, 0.15, ent);
+                // spring in from the tail corner
+                let sc = (0.55 + 0.45 * ease_out_back(ent)).max(0.1);
+                let (ox, oy) = (if r { col_x + col_w } else { col_x }, b);
+                let tf = |px: f32, py: f32| (ox + (px - ox) * sc, oy + (py - oy) * sc);
+                let bx = if r { col_x + col_w - bw } else { col_x };
+                let col = with_a(if r { BLUE } else { GREY }, fade);
+                let (x0, y0) = tf(bx, top);
+                let rad = (lh + pad_y * 2.0) * 0.5 * sc;
+                f.scene.shape(Shape::rect(x0, y0, bw * sc, bh * sc, rad, col));
+                // a tail on the last bubble of each run
+                if newer_side != Some(r) {
+                    let tsz = size * 0.55 * sc;
+                    let (cx0, cy0) = tf(if r { bx + bw } else { bx }, b);
+                    let tx = if r { cx0 - tsz * 0.62 } else { cx0 - tsz * 0.38 };
+                    f.scene.shape(Shape::rect(tx, cy0 - tsz * 0.92, tsz, tsz, tsz * 0.42, col));
+                }
+                let qs = ((sc * 50.0).round() / 50.0).max(0.1);
+                for (j, wb) in lay.words.iter().enumerate() {
+                    let a = reveal(j);
+                    if a <= 0.0 {
+                        continue;
+                    }
+                    let text = if line.words.is_empty() {
+                        line.text.split_whitespace().nth(j).unwrap_or("").to_string()
+                    } else {
+                        line.words[j].text.clone()
+                    };
+                    let (wx, wy) = tf(bx + pad_x + wb.x - rmin(wb), top + pad_y + wb.y - size * 0.05 + (1.0 - a) * size * 0.25);
+                    let t = Text::new(text, wx, wy, size, with_a(WHITE, a * fade))
+                        .family(Family::Lyric)
+                        .weight(600)
+                        .lh(1.2)
+                        .scale(qs)
+                        .clip(clip);
+                    f.scene.text(t);
+                }
+                // a new bubble pushes the older ones up as it arrives
+                bottom = b - bh * if i == newest { ent } else { 1.0 };
+                newer_side = Some(r);
+            }
+            if i == 0 {
+                break;
+            }
+            i -= 1;
         }
     }
 
