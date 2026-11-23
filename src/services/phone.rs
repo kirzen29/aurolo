@@ -33,8 +33,22 @@ pub enum Received {
     Notice(String, String),
 }
 
+/// The PC's own Wi-Fi hotspot, for when the phone isn't on the same network.
+#[derive(Clone, Default, PartialEq)]
+pub enum Hotspot {
+    #[default]
+    Off,
+    Starting,
+    On { ssid: String, pass: String, ip: String },
+    Failed(String),
+}
+
 #[derive(Default)]
 struct Inner {
+    port: u16,
+    hotspot: Hotspot,
+    /// Aurolo switched the hotspot on, so it switches it off again when sharing stops.
+    started_hotspot: bool,
     /// Files offered to the phone (the island's Shelf).
     files: Vec<PathBuf>,
     /// Recent clipboard text offered to the phone.
@@ -69,9 +83,46 @@ impl PhoneShare {
         self.on.load(Ordering::Relaxed)
     }
 
-    /// Address to put in the QR code while sharing is on.
+    /// Address to put in the QR code while sharing is on: the hotspot address once the
+    /// hotspot is up, otherwise the PC's address on its current network.
     pub fn url(&self) -> Option<String> {
-        self.inner.lock().url.clone()
+        let g = self.inner.lock();
+        match &g.hotspot {
+            Hotspot::On { ip, .. } if self.is_on() => Some(format!("http://{ip}:{}/?k={}", g.port, g.key)),
+            _ => g.url.clone(),
+        }
+    }
+
+    pub fn hotspot(&self) -> Hotspot {
+        self.inner.lock().hotspot.clone()
+    }
+
+    /// Turn on Windows' Mobile Hotspot (or reuse it if it's already on) so the phone can
+    /// join the PC directly.
+    pub fn start_hotspot(self: &Arc<Self>) {
+        {
+            let mut g = self.inner.lock();
+            if matches!(g.hotspot, Hotspot::Starting | Hotspot::On { .. }) {
+                return;
+            }
+            g.hotspot = Hotspot::Starting;
+        }
+        let me = self.clone();
+        std::thread::spawn(move || {
+            let res = hotspot_on();
+            let mut g = me.inner.lock();
+            g.hotspot = match res {
+                Ok((ssid, pass, ip, started)) => {
+                    g.started_hotspot |= started;
+                    crate::gfx::log(&format!("phone share: hotspot {ssid} on {ip}"));
+                    Hotspot::On { ssid, pass, ip }
+                }
+                Err(e) => {
+                    crate::gfx::log(&format!("phone share: hotspot failed: {e}"));
+                    Hotspot::Failed(e)
+                }
+            };
+        });
     }
 
     pub fn error(&self) -> Option<String> {
@@ -105,6 +156,10 @@ impl PhoneShare {
         let mut g = self.inner.lock();
         g.url = None;
         g.phones = 0;
+        g.hotspot = Hotspot::Off;
+        if std::mem::take(&mut g.started_hotspot) {
+            std::thread::spawn(hotspot_off);
+        }
     }
 
     pub fn start(self: &Arc<Self>) {
@@ -116,10 +171,8 @@ impl PhoneShare {
             *g += 1;
             *g
         };
-        let Some(ip) = lan_ip() else {
-            self.inner.lock().error = Some("Not connected to a network".into());
-            return;
-        };
+        // no network at all is fine: the hotspot can still connect the phone
+        let ip = lan_ip();
         let listener = PORTS.iter().find_map(|p| TcpListener::bind(("0.0.0.0", *p)).ok());
         let Some(listener) = listener else {
             self.inner.lock().error = Some("Couldn't open a port".into());
@@ -131,15 +184,16 @@ impl PhoneShare {
         {
             let mut g = self.inner.lock();
             g.key = key.clone();
-            g.url = Some(format!("http://{ip}:{port}/?k={key}"));
+            g.url = ip.map(|ip| format!("http://{ip}:{port}/?k={key}"));
+            g.port = port;
             g.error = None;
             g.last_hit = Some(Instant::now());
             g.phones = 0;
         }
         self.on.store(true, Ordering::Relaxed);
-        crate::gfx::log(&format!("phone share on {ip}:{port}"));
+        crate::gfx::log(&format!("phone share on {ip:?}:{port}"));
         if crate::demo::is_demo() {
-            crate::gfx::log(&format!("phone share demo link: http://{ip}:{port}/?k={key}"));
+            crate::gfx::log(&format!("phone share demo link: http://{ip:?}:{port}/?k={key}"));
         }
         let me = self.clone();
         std::thread::spawn(move || {
@@ -318,6 +372,76 @@ fn lan_ip() -> Option<std::net::Ipv4Addr> {
         std::net::IpAddr::V4(v) if !v.is_loopback() && !v.is_unspecified() => Some(v),
         _ => None,
     }
+}
+
+fn win_err(e: windows::core::Error) -> String {
+    let m = e.message().to_string();
+    if m.trim().is_empty() { format!("{:#x}", e.code().0) } else { m.trim().to_string() }
+}
+
+fn tethering() -> Result<windows::Networking::NetworkOperators::NetworkOperatorTetheringManager, String> {
+    use windows::Networking::Connectivity::NetworkInformation;
+    use windows::Networking::NetworkOperators::NetworkOperatorTetheringManager;
+    let prof = NetworkInformation::GetInternetConnectionProfile().map_err(|_| "The PC needs to be online to make a hotspot".to_string())?;
+    NetworkOperatorTetheringManager::CreateFromConnectionProfile(&prof).map_err(|e| format!("This PC can't make a hotspot ({})", win_err(e)))
+}
+
+/// Returns (network name, password, PC address on the hotspot, whether we switched it on).
+fn hotspot_on() -> Result<(String, String, String, bool), String> {
+    use windows::Networking::NetworkOperators::{TetheringOperationStatus, TetheringOperationalState};
+    let mgr = tethering()?;
+    let mut started = false;
+    if mgr.TetheringOperationalState().map_err(win_err)? != TetheringOperationalState::On {
+        let res = mgr.StartTetheringAsync().and_then(|op| op.join()).map_err(win_err)?;
+        if res.Status().map_err(win_err)? != TetheringOperationStatus::Success {
+            let msg = res.AdditionalErrorMessage().map(|m| m.to_string()).unwrap_or_default();
+            return Err(if msg.trim().is_empty() { "Windows couldn't start the hotspot".into() } else { msg });
+        }
+        started = true;
+    }
+    let cfg = mgr.GetCurrentAccessPointConfiguration().map_err(win_err)?;
+    let ssid = cfg.Ssid().map_err(win_err)?.to_string();
+    let pass = cfg.Passphrase().map_err(win_err)?.to_string();
+    // the hotspot adapter takes a moment to get its address
+    let mut ip = None;
+    for _ in 0..20 {
+        ip = hotspot_ip();
+        if ip.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    Ok((ssid, pass, ip.unwrap_or_else(|| "192.168.137.1".into()), started))
+}
+
+fn hotspot_off() {
+    if let Ok(mgr) = tethering() {
+        let _ = mgr.StopTetheringAsync().and_then(|op| op.join());
+        crate::gfx::log("phone share: hotspot off");
+    }
+}
+
+/// Windows gives its hotspot the 192.168.137.x range.
+fn hotspot_ip() -> Option<String> {
+    use windows::Networking::Connectivity::NetworkInformation;
+    use windows::Networking::HostNameType;
+    let names = NetworkInformation::GetHostNames().ok()?;
+    for h in names {
+        if h.Type().ok()? != HostNameType::Ipv4 {
+            continue;
+        }
+        let s = h.CanonicalName().ok()?.to_string();
+        if s.starts_with("192.168.137.") {
+            return Some(s);
+        }
+    }
+    None
+}
+
+/// Text for a "join this Wi-Fi" QR code, which phone cameras offer to connect to.
+pub fn wifi_qr(ssid: &str, pass: &str) -> String {
+    let esc = |s: &str| s.chars().flat_map(|c| if "\\;,:\"".contains(c) { vec!['\\', c] } else { vec![c] }).collect::<String>();
+    format!("WIFI:T:WPA;S:{};P:{};;", esc(ssid), esc(pass))
 }
 
 fn random_key() -> String {

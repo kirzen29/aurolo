@@ -121,6 +121,8 @@ pub struct Island {
     /// Phone sharing: cached QR modules for the current link, and whether the code is showing.
     qr: Option<(String, Vec<bool>, usize)>,
     show_qr: bool,
+    /// Hotspot steps: 0 page on shared Wi-Fi, 1 join the PC's hotspot, 2 page via hotspot.
+    hs_step: u8,
     social_seen: std::collections::HashMap<String, Instant>,
     /// Interactive area in logical window coords (for click-through toggling).
     pub hit: Option<[f32; 4]>,
@@ -170,6 +172,7 @@ impl Island {
             focus: false,
             shelf: vec![],
             qr: None,
+            hs_step: 0,
             show_qr: {
                 // demo: AUROLO_DEMO_PHONE=1 starts sharing with the code showing
                 let on = crate::demo::is_demo() && std::env::var("AUROLO_DEMO_PHONE").is_ok();
@@ -1317,26 +1320,27 @@ impl Island {
         start
     }
 
-    /// QR code for the phone page, with a way to stop sharing.
-    fn phone_qr(&mut self, f: &mut Frame, input: &Input, r: [f32; 4], a: f32) {
-        let share = crate::services::phone::share();
-        let [x, y, w, h] = r;
-        let Some(url) = share.url() else { return };
-        if self.qr.as_ref().map(|q| q.0 != url).unwrap_or(true) {
-            if let Ok(code) = qrcode::QrCode::new(url.as_bytes()) {
-                let n = code.width();
-                let bits = code.to_colors().iter().map(|c| *c == qrcode::Color::Dark).collect();
-                self.qr = Some((url.clone(), bits, n));
+    /// Draw `text` as a QR code centred in `[x, w]` from `y`, at most `avail` px square.
+    /// Returns the drawn side length.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_qr(&mut self, f: &mut Frame, text: &str, x: f32, y: f32, w: f32, avail: f32, a: f32) -> f32 {
+        if self.qr.as_ref().map(|q| q.0 != text).unwrap_or(true) {
+            match qrcode::QrCode::new(text.as_bytes()) {
+                Ok(code) => {
+                    let n = code.width();
+                    let bits = code.to_colors().iter().map(|c| *c == qrcode::Color::Dark).collect();
+                    self.qr = Some((text.to_string(), bits, n));
+                }
+                Err(_) => return 0.0,
             }
         }
-        let Some((_, bits, n)) = &self.qr else { return };
+        let Some((_, bits, n)) = &self.qr else { return 0.0 };
         let quiet = 2usize;
         let tot = (n + quiet * 2) as f32;
-        let avail = (w - 24.0).min(h - 100.0);
         let m = (avail / tot).floor().max(1.0);
         let side = m * tot;
         let qx = (x + (w - side) / 2.0).round();
-        let qy = (y + 38.0).round();
+        let qy = y.round();
         f.scene.shape(Shape::rect(qx, qy, side, side, 8.0, with_a(WHITE, a)));
         let ink = [0.0, 0.0, 0.0, a];
         for row in 0..*n {
@@ -1355,14 +1359,109 @@ impl Island {
                 f.scene.shape(Shape::rect(px, py, (c - start) as f32 * m, m, 0.0, ink));
             }
         }
+        side
+    }
+
+    /// QR codes for the phone: the page on the shared Wi-Fi, or (when the phone is on another
+    /// network) first the PC's hotspot to join, then the page. Plus a way to stop sharing.
+    fn phone_qr(&mut self, f: &mut Frame, input: &Input, r: [f32; 4], a: f32) {
+        use crate::services::phone::{share, wifi_qr, Hotspot};
+        let share = share();
+        let [x, y, w, h] = r;
+        let blue = rgba(10, 132, 255, 1.0);
+        let avail = (w - 24.0).min(h - 104.0);
+        let qy = y + 38.0;
+        if self.hs_step == 0 && share.url().is_none() && share.hotspot() == Hotspot::Off {
+            // not on any network: go straight to the hotspot
+            share.start_hotspot();
+            self.hs_step = 1;
+        }
+        let hs = share.hotspot();
+        let mut line1 = String::new();
+        let mut line2 = String::new();
+        let mut link: Option<&str> = None;
+        let mut next = false;
+        let mut side = 0.0;
+        match (&hs, self.hs_step) {
+            (Hotspot::Starting, _) => {
+                let p = (f.t * 2.0).sin() * 0.5 + 0.5;
+                f.scene.shape(Shape::rect(x + (w - avail) / 2.0, qy, avail, avail, 8.0, [1.0, 1.0, 1.0, (0.05 + 0.04 * p) * a]));
+                f.scene.text(Text::new("Starting hotspot…", x + w / 2.0, qy + avail / 2.0 - 8.0, 11.5, with_a(WHITE, 0.7 * a)).center());
+                side = avail;
+                line1 = "Turning on the PC's Wi-Fi".into();
+                line2 = "This takes a few seconds".into();
+            }
+            (Hotspot::On { ssid, pass, .. }, 1) => {
+                side = self.draw_qr(f, &wifi_qr(ssid, pass), x, qy, w, avail, a);
+                line1 = "1. Scan to join the PC's Wi-Fi".into();
+                line2 = ssid.clone();
+                next = true;
+            }
+            (Hotspot::Failed(e), step) if step > 0 => {
+                f.scene.text(Text::new("Hotspot didn't start", x + w / 2.0, qy + 30.0, 12.0, rgba(255, 105, 97, a)).center().weight(600));
+                f.scene.text(Text::new(e.clone(), x + 14.0, qy + 52.0, 10.5, with_a(WHITE, 0.6 * a)).max_w(w - 28.0));
+                side = avail;
+                line1 = "Or join the PC to your".into();
+                line2 = "phone's hotspot instead".into();
+                if share.url().is_some() {
+                    link = Some("Back to the code");
+                }
+            }
+            _ => {
+                if let Some(url) = share.url() {
+                    side = self.draw_qr(f, &url, x, qy, w, avail, a);
+                }
+                if matches!(hs, Hotspot::On { .. }) {
+                    line1 = "2. Scan to open Aurolo".into();
+                    link = Some("Back to step 1");
+                } else {
+                    line1 = "Scan with your phone camera".into();
+                    link = Some("Other network? Use hotspot");
+                }
+            }
+        }
         let ty = qy + side + 8.0;
-        f.scene.text(Text::new("Scan with your phone camera", x + w / 2.0, ty, 11.0, with_a(WHITE, 0.85 * a)).center().weight(600));
-        f.scene.text(Text::new("Phone must be on the same Wi-Fi", x + w / 2.0, ty + 16.0, 10.0, with_a(WHITE, 0.45 * a)).center());
-        let lw = f.measure(&Text::new("Stop sharing", 0.0, 0.0, 24.0 * 0.42, WHITE)).0 + 24.0 * 0.9;
-        let (c, _) = f.pill(input, "Stop sharing", x + (w - lw) / 2.0, y + h - 34.0, 24.0, false, WHITE);
-        if c {
+        f.scene.text(Text::new(line1, x + w / 2.0, ty, 11.0, with_a(WHITE, 0.85 * a)).center().weight(600));
+        if !line2.is_empty() && link.is_none() {
+            let t = f.fit(Text::new(line2, x + w / 2.0, ty + 16.0, 10.0, with_a(WHITE, 0.45 * a)).center(), w - 20.0);
+            f.scene.text(t);
+        }
+        if let Some(l) = link {
+            let lt = Text::new(l, x + w / 2.0, ty + 16.0, 10.0, with_a(blue, a)).center().weight(600);
+            let (lw, _) = f.measure(&lt);
+            let lr = [x + (w - lw) / 2.0 - 4.0, ty + 13.0, lw + 8.0, 18.0];
+            let lt = if input.over(lr) { Text { color: mix(blue, WHITE, 0.35), ..lt } } else { lt };
+            f.scene.text(lt);
+            if input.clicked(lr) {
+                match l {
+                    "Other network? Use hotspot" => {
+                        share.start_hotspot();
+                        self.hs_step = 1;
+                    }
+                    "Back to step 1" => self.hs_step = 1,
+                    _ => self.hs_step = 0,
+                }
+            }
+        }
+        // bottom row: Next (hotspot step 1) and Stop sharing
+        let by = y + h - 34.0;
+        let mut stop = false;
+        if next {
+            let sw = f.measure(&Text::new("Stop", 0.0, 0.0, 24.0 * 0.42, WHITE)).0 + 24.0 * 0.9;
+            let nw = f.measure(&Text::new("Next", 0.0, 0.0, 24.0 * 0.42, WHITE).weight(600)).0 + 24.0 * 0.9;
+            let x0 = x + (w - (nw + sw + 8.0)) / 2.0;
+            stop = f.pill(input, "Stop", x0, by, 24.0, false, WHITE).0;
+            if f.pill(input, "Next", x0 + sw + 8.0, by, 24.0, true, blue).0 {
+                self.hs_step = 2;
+            }
+        } else {
+            let lw = f.measure(&Text::new("Stop sharing", 0.0, 0.0, 24.0 * 0.42, WHITE)).0 + 24.0 * 0.9;
+            stop = f.pill(input, "Stop sharing", x + (w - lw) / 2.0, by, 24.0, false, WHITE).0;
+        }
+        if stop {
             share.stop();
             self.show_qr = false;
+            self.hs_step = 0;
         }
     }
 
@@ -1469,6 +1568,7 @@ impl Island {
             if !sharing {
                 share.start();
                 self.show_qr = true;
+                self.hs_step = 0;
             } else {
                 self.show_qr = !self.show_qr;
             }

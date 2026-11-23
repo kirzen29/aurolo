@@ -32,6 +32,7 @@ features = [
   "Media_Control",
   "Storage_Streams",
   "Networking_Connectivity",
+  "Networking_NetworkOperators",
   "Devices_Enumeration",
   "Devices_Radios",
   "Win32_NetworkManagement_WiFi",
