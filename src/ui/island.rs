@@ -118,6 +118,9 @@ pub struct Island {
     dial_drag: Option<(f32, i32, bool)>,
     pub focus: bool,
     shelf: Vec<PathBuf>,
+    /// Phone sharing: cached QR modules for the current link, and whether the code is showing.
+    qr: Option<(String, Vec<bool>, usize)>,
+    show_qr: bool,
     social_seen: std::collections::HashMap<String, Instant>,
     /// Interactive area in logical window coords (for click-through toggling).
     pub hit: Option<[f32; 4]>,
@@ -166,6 +169,15 @@ impl Island {
             dial_drag: None,
             focus: false,
             shelf: vec![],
+            qr: None,
+            show_qr: {
+                // demo: AUROLO_DEMO_PHONE=1 starts sharing with the code showing
+                let on = crate::demo::is_demo() && std::env::var("AUROLO_DEMO_PHONE").is_ok();
+                if on {
+                    crate::services::phone::share().start();
+                }
+                on
+            },
             social_seen: Default::default(),
             hit: None,
             hidden: false,
@@ -314,7 +326,34 @@ impl Island {
             }
             self.hud = Some((Hud::Message("Added to shelf".into(), file_name(p)), t + 2.0));
         }
+
+        // ---- phone sharing: offer the shelf, take in what the phone sends
+        let share = crate::services::phone::share();
+        for r in share.take_inbox() {
+            match r {
+                crate::services::phone::Received::File(p) => {
+                    self.shelf.retain(|q| q != &p);
+                    self.hud = Some((Hud::Message("From your phone".into(), file_name(&p)), t + 3.0));
+                    self.shelf.insert(0, p);
+                }
+                crate::services::phone::Received::Text(s) => {
+                    platform::set_clipboard(&s);
+                    let one: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+                    self.hud = Some((Hud::Message("Text from your phone".into(), one.chars().take(48).collect()), t + 3.0));
+                }
+                crate::services::phone::Received::Notice(title, sub) => {
+                    if title == "Phone connected" {
+                        self.show_qr = false;
+                    }
+                    self.hud = Some((Hud::Message(title, sub), t + 2.5));
+                }
+            }
+        }
         self.shelf.truncate(12);
+        if share.is_on() {
+            let clip = shared.misc.read().clipboard.clone();
+            share.offer(&self.shelf, &clip);
+        }
 
         // ---- mode state machine
         let pill = self.pill_rect(f.w);
@@ -1278,6 +1317,55 @@ impl Island {
         start
     }
 
+    /// QR code for the phone page, with a way to stop sharing.
+    fn phone_qr(&mut self, f: &mut Frame, input: &Input, r: [f32; 4], a: f32) {
+        let share = crate::services::phone::share();
+        let [x, y, w, h] = r;
+        let Some(url) = share.url() else { return };
+        if self.qr.as_ref().map(|q| q.0 != url).unwrap_or(true) {
+            if let Ok(code) = qrcode::QrCode::new(url.as_bytes()) {
+                let n = code.width();
+                let bits = code.to_colors().iter().map(|c| *c == qrcode::Color::Dark).collect();
+                self.qr = Some((url.clone(), bits, n));
+            }
+        }
+        let Some((_, bits, n)) = &self.qr else { return };
+        let quiet = 2usize;
+        let tot = (n + quiet * 2) as f32;
+        let avail = (w - 24.0).min(h - 100.0);
+        let m = (avail / tot).floor().max(1.0);
+        let side = m * tot;
+        let qx = (x + (w - side) / 2.0).round();
+        let qy = (y + 38.0).round();
+        f.scene.shape(Shape::rect(qx, qy, side, side, 8.0, with_a(WHITE, a)));
+        let ink = [0.0, 0.0, 0.0, a];
+        for row in 0..*n {
+            let mut c = 0;
+            while c < *n {
+                if !bits[row * n + c] {
+                    c += 1;
+                    continue;
+                }
+                let start = c;
+                while c < *n && bits[row * n + c] {
+                    c += 1;
+                }
+                let px = qx + (quiet + start) as f32 * m;
+                let py = qy + (quiet + row) as f32 * m;
+                f.scene.shape(Shape::rect(px, py, (c - start) as f32 * m, m, 0.0, ink));
+            }
+        }
+        let ty = qy + side + 8.0;
+        f.scene.text(Text::new("Scan with your phone camera", x + w / 2.0, ty, 11.0, with_a(WHITE, 0.85 * a)).center().weight(600));
+        f.scene.text(Text::new("Phone must be on the same Wi-Fi", x + w / 2.0, ty + 16.0, 10.0, with_a(WHITE, 0.45 * a)).center());
+        let lw = f.measure(&Text::new("Stop sharing", 0.0, 0.0, 24.0 * 0.42, WHITE)).0 + 24.0 * 0.9;
+        let (c, _) = f.pill(input, "Stop sharing", x + (w - lw) / 2.0, y + h - 34.0, 24.0, false, WHITE);
+        if c {
+            share.stop();
+            self.show_qr = false;
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn tab_tools(&mut self, f: &mut Frame, input: &Input, shared: &Shared, pal: &Palette, area: [f32; 4], a: f32, cfg: &Config) {
         let [x, y, w, h] = area;
@@ -1369,8 +1457,28 @@ impl Island {
             }
         }
 
-        // ---- Shelf
+        // ---- Shelf (+ phone sharing)
         let r = card(f, 2, "Shelf", ic::FOLDER);
+        let share = crate::services::phone::share();
+        let sharing = share.is_on();
+        let blue = rgba(10, 132, 255, 1.0);
+        let label = if sharing { "Phone on" } else { "Phone" };
+        let pw = f.measure(&Text::new(label, 0.0, 0.0, 22.0 * 0.42, WHITE).weight(if sharing { 600 } else { 500 })).0 + 22.0 * 0.9;
+        let (c, _) = f.pill(input, label, r[0] + cw - pw - 10.0, y + 9.0, 22.0, sharing, blue);
+        if c {
+            if !sharing {
+                share.start();
+                self.show_qr = true;
+            } else {
+                self.show_qr = !self.show_qr;
+            }
+        }
+        if sharing && self.show_qr {
+            self.phone_qr(f, input, r, a);
+        } else {
+        if let (false, Some(err)) = (sharing, share.error()) {
+            f.scene.text(Text::new(err, r[0] + cw / 2.0, y + h - 40.0, 10.5, rgba(255, 105, 97, a)).center());
+        }
         if self.shelf.is_empty() {
             f.scene.text(Text::new("Drag files onto", r[0] + cw / 2.0, y + h / 2.0 - 18.0, 12.0, with_a(WHITE, 0.4 * a)).center());
             f.scene.text(Text::new("the island to keep", r[0] + cw / 2.0, y + h / 2.0, 12.0, with_a(WHITE, 0.4 * a)).center());
@@ -1399,8 +1507,12 @@ impl Island {
         if let Some(k) = remove {
             self.shelf.remove(k);
         }
-        if !self.shelf.is_empty() {
+        if sharing {
+            let msg = if share.phone_seen() { "Phone can see these files" } else { "Waiting for your phone…" };
+            f.scene.text(Text::new(msg, r[0] + cw / 2.0, y + h - 20.0, 10.0, with_a(blue, 0.9 * a)).center());
+        } else if !self.shelf.is_empty() {
             f.scene.text(Text::new("click open · right-click remove", r[0] + cw / 2.0, y + h - 20.0, 10.0, with_a(WHITE, 0.35 * a)).center());
+        }
         }
 
         // ---- Today
