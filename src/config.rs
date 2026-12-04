@@ -98,7 +98,9 @@ pub struct Config {
     pub fullscreen_style: LyricStyle,
     /// Font family used for lyrics ("" = Segoe UI Variable Display).
     pub lyrics_font: String,
-    pub lyrics_offset_ms: i64,
+    /// Lyric sync nudges per song ("artist\u{1}title", lowercase) in ms. Songs not listed
+    /// play with no offset, so a nudge for one song never shifts the others.
+    pub lyrics_offsets: std::collections::BTreeMap<String, i64>,
     pub widget_pos: Option<(i32, i32)>,
     /// true = lyrics only, false = full card with art, title and controls.
     pub widget_lyrics_only: bool,
@@ -134,7 +136,7 @@ impl Default for Config {
             widget_style: LyricStyle::Karaoke,
             fullscreen_style: LyricStyle::Constellation,
             lyrics_font: String::new(),
-            lyrics_offset_ms: 0,
+            lyrics_offsets: Default::default(),
             widget_pos: None,
             widget_lyrics_only: false,
             widget_background: WidgetBg::Glass,
@@ -257,5 +259,23 @@ impl Config {
         if let Ok(s) = toml::to_string_pretty(self) {
             let _ = std::fs::write(config_path(), s);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn per_song_offsets_round_trip() {
+        let mut c = Config::default();
+        c.lyrics_offsets.insert("night bus\u{1}paper stars".into(), 300);
+        c.lyrics_offsets.insert("artist \"q\" = x\u{1}song [live]".into(), -150);
+        let s = toml::to_string_pretty(&c).expect("serialize");
+        let back: Config = toml::from_str(&s).expect("parse");
+        assert_eq!(back.lyrics_offsets, c.lyrics_offsets);
+        // an old config with the global offset still loads
+        let old: Config = toml::from_str("lyrics_offset_ms = 250\n").expect("old config");
+        assert!(old.lyrics_offsets.is_empty());
     }
 }

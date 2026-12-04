@@ -140,6 +140,8 @@ pub struct App {
     /// Hotkey "already in use" warnings logged (lyrics, island).
     hk_warned: (bool, bool),
     last_taskbar_sync: Instant,
+    /// Song whose sync offset is loaded into `shared.lyrics_offset`.
+    offset_song: String,
     backdrop: Option<Win>,
     tray: Option<TrayIcon>,
     menu: Option<MenuIds>,
@@ -174,7 +176,6 @@ struct MenuIds {
 
 impl App {
     pub fn new(shared: Arc<Shared>, cfg: Config) -> Self {
-        *shared.lyrics_offset.write() = cfg.lyrics_offset_ms as f64 / 1000.0;
         App {
             gpu: None,
             shared,
@@ -195,6 +196,7 @@ impl App {
             gpu_retry_at: None,
             hk_warned: (false, false),
             last_taskbar_sync: Instant::now(),
+            offset_song: String::new(),
             backdrop: None,
             tray: None,
             menu: None,
@@ -531,12 +533,40 @@ impl App {
         }
     }
 
+    /// Nudge lyric sync for the song that's playing. The nudge is remembered for that song
+    /// only; every other song keeps the default (no offset).
     fn set_offset(&mut self, delta: f64, reset: bool) {
+        self.sync_song_offset();
         let mut o = self.shared.lyrics_offset.write();
         *o = if reset { 0.0 } else { *o + delta };
-        self.cfg.lyrics_offset_ms = (*o * 1000.0).round() as i64;
+        let ms = (*o * 1000.0).round() as i64;
         drop(o);
+        if self.offset_song.is_empty() {
+            return;
+        }
+        if ms == 0 {
+            self.cfg.lyrics_offsets.remove(&self.offset_song);
+        } else {
+            self.cfg.lyrics_offsets.insert(self.offset_song.clone(), ms);
+            while self.cfg.lyrics_offsets.len() > 2000 {
+                let k = self.cfg.lyrics_offsets.keys().next().cloned().unwrap();
+                self.cfg.lyrics_offsets.remove(&k);
+            }
+        }
         self.cfg.save();
+    }
+
+    /// When the song changes, load its own sync offset (or none).
+    fn sync_song_offset(&mut self) {
+        let key = {
+            let m = self.shared.media.read();
+            if m.title.is_empty() { String::new() } else { format!("{}\u{1}{}", m.artist.trim(), m.title.trim()).to_lowercase() }
+        };
+        if key != self.offset_song {
+            let ms = self.cfg.lyrics_offsets.get(&key).copied().unwrap_or(0);
+            *self.shared.lyrics_offset.write() = ms as f64 / 1000.0;
+            self.offset_song = key;
+        }
     }
 
     fn sync_style_checks(&self) {
@@ -1173,6 +1203,7 @@ impl ApplicationHandler for App {
                 crate::desktop::reapply_wallpaper(&self.cfg.wallpaper_dir);
             }
         }
+        self.sync_song_offset();
         if now.duration_since(self.last_taskbar_sync) > Duration::from_millis(700) {
             self.last_taskbar_sync = now;
             self.sync_windows_taskbar();

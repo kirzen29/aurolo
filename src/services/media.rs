@@ -84,6 +84,10 @@ fn run(shared: &Arc<Shared>, rx: &Receiver<MediaCmd>, lyrics_tx: &std::sync::mps
     let mut last_key = String::new();
     let mut last_art_key = String::new();
     let mut art_retry = 0;
+    // last raw position / timestamp reported by the player, to spot players that move the
+    // position without updating its timestamp
+    let mut last_raw = -1.0f64;
+    let mut last_upd = 0i64;
     loop {
         let session = pick_session(&mgr);
         // handle commands
@@ -142,7 +146,11 @@ fn run(shared: &Arc<Shared>, rx: &Receiver<MediaCmd>, lyrics_tx: &std::sync::mps
                 let e = t.EndTime().map(|d| d.Duration as f64 / 1e7).unwrap_or(0.0);
                 let updated = t.LastUpdatedTime().map(|d| d.UniversalTime).unwrap_or(0);
                 let mut p = p - st;
-                if playing && updated > 0 {
+                // a fresh position with a stale timestamp was sampled just now, not back then
+                let stale_stamp = updated == last_upd && (p - last_raw).abs() > 0.001 && last_raw >= 0.0;
+                last_raw = p;
+                last_upd = updated;
+                if playing && updated > 0 && !stale_stamp {
                     let since = (now_filetime() - updated) as f64 / 1e7;
                     if (0.0..36000.0).contains(&since) {
                         p += since;
@@ -169,10 +177,14 @@ fn run(shared: &Arc<Shared>, rx: &Receiver<MediaCmd>, lyrics_tx: &std::sync::mps
             m.app = app.clone();
             m.duration = dur;
             m.track_id = track_id;
-            // keep our smooth clock unless it drifted noticeably
-            let drift = (ours - pos).abs();
-            if track_changed || m.playing != playing || drift > 0.9 || m.pos_at.is_none() {
+            // Keep our own smooth clock, but follow the player closely: small drift is
+            // eased out over a few polls (no visible jump); a big one is a seek, so snap.
+            let drift = pos - ours;
+            if track_changed || m.playing != playing || !playing || drift.abs() > 1.5 || m.pos_at.is_none() {
                 m.position = pos;
+                m.pos_at = Some(Instant::now());
+            } else if drift.abs() > 0.02 {
+                m.position = ours + drift * 0.4;
                 m.pos_at = Some(Instant::now());
             }
             m.playing = playing;

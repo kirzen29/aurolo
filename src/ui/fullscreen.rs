@@ -177,7 +177,7 @@ impl Fullscreen {
             // snap to the step grid so repeated presses read cleanly (+0.1, +0.2 …)
             let target = ((offset + nudge) / SYNC_STEP).round() * SYNC_STEP;
             action = FsAction::Offset(target - offset);
-            let hint = if target > 1e-6 { "  ·  lyrics ahead" } else if target < -1e-6 { "  ·  lyrics behind" } else { "" };
+            let hint = if target.abs() > 1e-6 { "  ·  this song only" } else { "  ·  default" };
             self.toast = Some((format!("{}{hint}", sync_label(target)), f.t));
         }
 
