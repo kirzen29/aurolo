@@ -286,6 +286,46 @@ pub fn shell_icon(parsing: &str) -> Option<(u32, u32, Vec<u8>)> {
 /// Hide or show the Windows taskbar on every monitor. Windows shows it again by itself
 /// when Explorer restarts, so callers re-apply this periodically.
 pub fn set_windows_taskbar_visible(visible: bool) {
+    // A hidden taskbar still reserves its strip of the screen, which pushed Aurolo's dock
+    // up and left a see-through gap under it. While it's hidden, switch the taskbar to
+    // auto-hide (which releases the strip) and put the user's own setting back afterwards.
+    // The original setting is kept in a file so a crash can't lose it.
+    let mark = crate::config::data_dir().join("taskbar-state");
+    let state = taskbar_state();
+    if !visible {
+        if !mark.exists() {
+            let _ = std::fs::write(&mark, state.to_string());
+        }
+        if state & ABS_AUTOHIDE == 0 {
+            set_taskbar_state(state | ABS_AUTOHIDE);
+        }
+    }
+    set_taskbar_windows(visible);
+    if visible {
+        if let Some(orig) = std::fs::read_to_string(&mark).ok().and_then(|s| s.trim().parse::<u32>().ok()) {
+            if orig != state {
+                set_taskbar_state(orig);
+            }
+            let _ = std::fs::remove_file(&mark);
+        }
+    }
+}
+
+fn taskbar_state() -> u32 {
+    let mut abd = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, ..Default::default() };
+    unsafe { SHAppBarMessage(ABM_GETSTATE, &mut abd) as u32 }
+}
+
+fn set_taskbar_state(state: u32) {
+    let mut abd = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, lParam: LPARAM(state as isize), ..Default::default() };
+    unsafe {
+        abd.hWnd = FindWindowW(windows::core::w!("Shell_TrayWnd"), PCWSTR::null()).unwrap_or_default();
+        SHAppBarMessage(ABM_SETSTATE, &mut abd);
+    }
+    crate::gfx::log(&format!("windows taskbar state -> {state:#x}"));
+}
+
+fn set_taskbar_windows(visible: bool) {
     unsafe extern "system" fn cb(hwnd: HWND, lp: LPARAM) -> windows::core::BOOL {
         unsafe {
             let mut cls = [0u16; 64];
