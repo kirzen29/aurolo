@@ -32,6 +32,7 @@ enum Tab {
     Daily,
     Social,
     Game,
+    Music,
     Notes,
     Plan,
     Weather,
@@ -215,6 +216,7 @@ impl Island {
             "daily" => Tab::Daily,
             "social" => Tab::Social,
             "game" => Tab::Game,
+            "music" => Tab::Music,
             "notes" => Tab::Notes,
             "plan" => Tab::Plan,
             "weather" => Tab::Weather,
@@ -811,27 +813,39 @@ impl Island {
         // tabs
         let mut tx = x + 22.0;
         let ty = y + 18.0;
-        for (tab, name, g) in [
+        let tabs = [
             (Tab::Media, "Now Playing", ic::MUSIC),
             (Tab::System, "System", ic::CHIP),
             (Tab::Tools, "Tools", ic::STOPWATCH),
             (Tab::Daily, "Daily", ic::BELL),
             (Tab::Social, "Social", ic::CHAT),
             (Tab::Game, "Game", '\u{E7FC}'),
+            (Tab::Music, "Playlists", '\u{E90B}'),
             (Tab::Notes, "Notes", '\u{E70B}'),
             (Tab::Plan, "Plan", ic::CALENDAR),
             (Tab::Weather, "Weather", '\u{E706}'),
-        ] {
+        ];
+        // The tabs must end before the power/settings buttons left of the search box. If they
+        // would run into them, the icon-only tabs (and the gaps) get narrower.
+        let limit = x + w - 22.0 - 196.0 - 20.0 - 32.0 - 18.0;
+        let open_w = tabs
+            .iter()
+            .find(|t| t.0 == self.tab && !self.launcher_typing())
+            .map(|t| f.measure(&Text::new(t.1, 0.0, 0.0, 12.5, WHITE).weight(600)).0 + 44.0);
+        let icons = tabs.len() as f32 - if open_w.is_some() { 1.0 } else { 0.0 };
+        let room = limit - tx - open_w.map(|w| w + 5.0).unwrap_or(0.0);
+        let (icon_w, gap) = if icons * 37.0 <= room { (32.0, 5.0) } else { ((room / icons - 3.0).clamp(22.0, 32.0), 3.0) };
+        for (tab, name, g) in tabs {
             let on = self.tab == tab && !self.launcher_typing();
             // the open tab is a pill with its name; the others are just icons
             let label = Text::new(name, 0.0, 0.0, 12.5, WHITE).weight(600);
-            let bw = if on { f.measure(&label).0 + 44.0 } else { 32.0 };
+            let bw = if on { f.measure(&label).0 + 44.0 } else { icon_w };
             let r = [tx, ty, bw, 30.0];
             let hov = input.over(r);
             let bg = if on { with_a(WHITE, 0.9 * a) } else if hov { [1.0, 1.0, 1.0, 0.12 * a] } else { [1.0, 1.0, 1.0, 0.05 * a] };
             f.scene.shape(Shape::rect(tx, ty, bw, 30.0, 15.0, bg));
             let fg = if on { [0.04, 0.03, 0.06, a] } else { with_a(WHITE, if hov { 0.95 } else { 0.7 } * a) };
-            f.icon(g, tx + 16.0, ty + 15.0, 12.5, fg);
+            f.icon(g, tx + if on { 16.0 } else { bw / 2.0 }, ty + 15.0, 12.5, fg);
             if on {
                 f.scene.text(Text { x: tx + 30.0, y: ty + 7.0, color: fg, ..label });
             }
@@ -842,7 +856,7 @@ impl Island {
                 self.extras.stop_editing();
                 self.query.clear();
             }
-            tx += bw + 5.0;
+            tx += bw + gap;
         }
         // search box
         let sw = 196.0;
@@ -911,6 +925,7 @@ impl Island {
             Tab::Social => self.tab_social(f, input, shared, area, a, cfg),
             Tab::Daily => self.tab_daily(f, input, shared, pal, area, a),
             Tab::Game => self.extras.tab_game(f, input, shared, pal, area, a),
+            Tab::Music => self.extras.tab_playlists(f, input, shared, pal, area, a),
             Tab::Notes => self.extras.tab_notes(f, input, pal, area, a),
             Tab::Plan => self.extras.tab_plan(f, input, pal, area, a),
             Tab::Weather => {

@@ -471,6 +471,14 @@ pub struct Extras {
     lock_choice: i64,
     hold_since: Option<f32>,
     blocked_count: u32,
+    playlists: Vec<crate::services::spotify::Playlist>,
+    pl_synced_at: f32,
+    pl_sync: crate::services::spotify::Synced,
+    pl_syncing: Arc<std::sync::atomic::AtomicBool>,
+    pl_pos: f32,
+    pl_target: i64,
+    pl_out: crate::services::spotify::Outcome,
+    pl_busy: Option<(usize, f32)>,
 }
 
 fn fmt_mins(m: i64) -> String {
@@ -514,6 +522,14 @@ impl Extras {
             icons: HashMap::new(),
             sched_day: None,
             notes_scroll: 0.0,
+            playlists: vec![],
+            pl_synced_at: -999.0,
+            pl_sync: Arc::new(Mutex::new(None)),
+            pl_syncing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            pl_pos: 0.0,
+            pl_target: 0,
+            pl_out: Arc::new(Mutex::new(None)),
+            pl_busy: None,
         }
     }
 
@@ -1089,6 +1105,194 @@ impl Extras {
                 self.input.clear();
                 self.save();
             }
+        }
+    }
+
+    // ------------------------------------------------------------- playlists
+
+    fn cover_for(&mut self, f: &mut Frame, path: &Path) -> Option<u64> {
+        let id = path.to_string_lossy().to_string();
+        if !self.icons.contains_key(&id) {
+            let k = key_of(&id);
+            let v = crate::desktop::thumbnail(path, 360).map(|p| {
+                f.painter.upload_image(f.gpu, k, p.0, p.1, &p.2);
+                k
+            });
+            self.icons.insert(id.clone(), v);
+        }
+        let k = (*self.icons.get(&id)?)?;
+        if !f.painter.has_image(k) {
+            self.icons.remove(&id);
+            return None;
+        }
+        f.painter.touch_image(k);
+        Some(k)
+    }
+
+    fn pl_turn(&mut self, steps: i64) {
+        if !self.playlists.is_empty() {
+            self.pl_target += steps;
+        }
+    }
+
+    fn pl_play(&mut self, f: &Frame, k: usize, shuffle: bool) {
+        if matches!(self.pl_busy, Some((_, t0)) if f.t - t0 < 4.0) {
+            return;
+        }
+        if let Some(p) = self.playlists.get(k) {
+            self.pl_busy = Some((k, f.t));
+            crate::services::spotify::play(p, shuffle, self.pl_out.clone());
+        }
+    }
+
+    /// Spotify playlists as a dial (like the dock's wallpaper dial): scroll or use the arrows
+    /// to turn it, click a side cover to bring it to the middle, click the middle one to shuffle.
+    pub fn tab_playlists(&mut self, f: &mut Frame, input: &Input, shared: &Shared, pal: &Palette, area: [f32; 4], a: f32) {
+        let [x, y, w, h] = area;
+        // first look: the saved list right away, then live names and covers from Spotify;
+        // re-checked every couple of minutes while the tab is open, so a changed cover shows up
+        if self.playlists.is_empty() && self.pl_synced_at < -100.0 {
+            self.playlists = crate::services::spotify::load_playlists();
+        }
+        if f.t - self.pl_synced_at > 120.0 {
+            self.pl_synced_at = f.t;
+            crate::services::spotify::sync(self.pl_sync.clone(), self.pl_syncing.clone());
+        }
+        if let Some(list) = self.pl_sync.lock().take() {
+            if !list.is_empty() {
+                self.playlists = list;
+            }
+        }
+        if let Some((title, body)) = self.pl_out.lock().take() {
+            shared.hud(Hud::Message(title, body));
+            self.pl_busy = None;
+        }
+        let r = [x, y, w, h];
+        f.scene.shape(Shape::rect(x, y, w, h, 20.0, [1.0, 1.0, 1.0, 0.045 * a]));
+        if self.playlists.is_empty() {
+            f.scene.text(Text::new("No playlists yet: run the Spotify organiser to add them", x + w / 2.0, y + h / 2.0 - 8.0, 12.0, with_a(WHITE, 0.5 * a)).center());
+            return;
+        }
+        let n = self.playlists.len() as i64;
+        if input.over(r) && input.scroll.abs() > 0.01 {
+            self.pl_turn(if input.scroll > 0.0 { -1 } else { 1 });
+        }
+        if input.key(Key::Left) {
+            self.pl_turn(-1);
+        }
+        if input.key(Key::Right) {
+            self.pl_turn(1);
+        }
+        let target = self.pl_target as f32;
+        self.pl_pos = if (self.pl_pos - target).abs() > 0.001 { crate::anim::approach(self.pl_pos, target, 12.0, f.dt) } else { target };
+        let pos = self.pl_pos;
+        let cur = self.pl_target.rem_euclid(n) as usize;
+
+        // ---- the dial: covers on a shallow arc, the middle one big and lit
+        let footer = 62.0;
+        let big = (h - footer - 22.0).min(200.0).max(60.0);
+        let cx = x + w / 2.0;
+        let cy = y + 14.0 + big / 2.0;
+        let spacing = big * 0.82;
+        let reach = ((w / 2.0 - 40.0) / spacing).clamp(1.0, 4.0);
+        let center_i = pos.round() as i64;
+        let span = reach.ceil() as i64 + 1;
+        let mut order: Vec<i64> = (center_i - span..=center_i + span).collect();
+        order.sort_by(|p, q| (*q as f32 - pos).abs().partial_cmp(&(*p as f32 - pos).abs()).unwrap());
+        let mut clicked: Option<i64> = None;
+        let clip = [x + 6.0, y, x + w - 6.0, y + h];
+        for i in order {
+            let d = i as f32 - pos;
+            let off = i - center_i;
+            // with only a few playlists, show each one once instead of repeating it
+            if d.abs() > reach + 0.6 || off < -((n - 1) / 2) || off > n / 2 {
+                continue;
+            }
+            let scale = 1.0 - 0.17 * d.abs().min(3.5);
+            let s = big * scale;
+            let tx = cx + d * spacing - d.signum() * d.abs().powf(1.5) * big * 0.07 - s / 2.0;
+            let ty = cy - s / 2.0 + d * d * big * 0.035;
+            let edge = ((reach + 0.6 - d.abs()) / 0.9).clamp(0.0, 1.0);
+            let fade = (1.0 - d.abs() / (reach + 1.5)).clamp(0.0, 1.0) * edge * a;
+            let k = i.rem_euclid(n) as usize;
+            let p = self.playlists[k].clone();
+            let rr = 14.0 * scale;
+            if d.abs() < 0.5 {
+                f.scene.shape(Shape::glow(cx, cy + 6.0, s * 0.68, with_a(pal.primary, 0.32 * a), 2.0));
+                f.scene.shape(Shape::rect(tx, ty + 6.0, s, s, rr, [0.0, 0.0, 0.0, 0.35 * a]).soft(14.0));
+            }
+            match p.cover.as_ref().and_then(|c| self.cover_for(f, c)) {
+                Some(key) => f.scene.image(ImageDraw::new(key, tx, ty, s, s, rr).opacity(fade)),
+                None => {
+                    let (c0, c1) = crate::ui::app_colors(&p.name);
+                    f.scene.shape(Shape::rect(tx, ty, s, s, rr, with_a(c0, fade)).grad(with_a(c1, fade), 0.8));
+                    let t = f.fit(Text::new(&p.name, tx + s / 2.0, ty + s / 2.0 - 8.0, 13.0 * scale, with_a(WHITE, fade)).center().weight(700), s - 12.0);
+                    f.scene.text(t);
+                }
+            }
+            // side covers dim a little so the middle one reads first
+            if d.abs() >= 0.5 {
+                f.scene.shape(Shape::rect(tx, ty, s, s, rr, [0.0, 0.0, 0.0, 0.28 * fade]));
+            }
+            let cr = [tx, ty, s, s];
+            let hov = input.over(cr) && input.over([clip[0], clip[1], clip[2] - clip[0], clip[3] - clip[1]]);
+            let ring = if d.abs() < 0.5 { 0.85 } else if hov { 0.5 } else { 0.12 };
+            f.scene.shape(Shape::stroke(tx, ty, s, s, rr, if d.abs() < 0.5 { 1.6 } else { 1.0 }, with_a(WHITE, ring * fade)));
+            if d.abs() < 0.5 && hov {
+                // play glyph over the middle cover on hover: click = shuffle
+                f.scene.shape(Shape::rect(tx, ty, s, s, rr, [0.0, 0.0, 0.0, 0.22 * a]));
+                f.scene.shape(Shape::rect(cx - 22.0, cy - 22.0, 44.0, 44.0, 22.0, with_a(pal.primary, 0.95 * a)));
+                f.icon('\u{E8B1}', cx, cy, 16.0, with_a(BLACK, 0.9 * a));
+            }
+            if hov && input.clicked(cr) {
+                clicked = Some(i);
+            }
+        }
+        if let Some(i) = clicked {
+            if i == self.pl_target {
+                self.pl_play(f, cur, true);
+            } else {
+                self.pl_turn(i - self.pl_target);
+            }
+        }
+        // arrows
+        if f.icon_button(input, '\u{E76B}', x + 24.0, cy, 12.0, with_a(WHITE, 0.85 * a)) {
+            self.pl_turn(-1);
+        }
+        if f.icon_button(input, '\u{E76C}', x + w - 24.0, cy, 12.0, with_a(WHITE, 0.85 * a)) {
+            self.pl_turn(1);
+        }
+
+        // ---- footer: name, position, and the two play buttons
+        let fy = y + h - footer + 6.0;
+        let name = self.playlists[cur].name.clone();
+        let busy = matches!(self.pl_busy, Some((i, t0)) if i == cur && f.t - t0 < 8.0);
+        let nt = f.fit(Text::new(&name, x + 22.0, fy + 4.0, 17.0, with_a(WHITE, 0.97 * a)).weight(700).family(Family::Display), w * 0.42);
+        f.scene.text(nt);
+        let sub = if busy { format!("starting{}", ".".repeat(1 + ((f.t * 3.0) as usize % 3))) } else { format!("{} / {}  ·  scroll to browse", cur + 1, n) };
+        f.scene.text(Text::new(sub, x + 22.0, fy + 30.0, 11.0, with_a(WHITE, 0.5 * a)));
+        let bh = 34.0;
+        let by = fy + 6.0;
+        let bw_s = 118.0;
+        let bw_o = 132.0;
+        let bx_o = x + w - 18.0 - bw_o;
+        let bx_s = bx_o - 10.0 - bw_s;
+        let sr = [bx_s, by, bw_s, bh];
+        let or = [bx_o, by, bw_o, bh];
+        let sh = input.over(sr);
+        let oh = input.over(or);
+        f.scene.shape(Shape::rect(sr[0], sr[1], sr[2], sr[3], bh / 2.0, with_a(pal.primary, if sh { 1.0 } else { 0.88 } * a)));
+        f.icon('\u{E8B1}', bx_s + 26.0, by + bh / 2.0, 12.5, with_a(BLACK, 0.9 * a));
+        f.scene.text(Text::new("Shuffle", bx_s + 44.0, by + 9.0, 13.0, with_a(BLACK, 0.9 * a)).weight(700));
+        f.scene.shape(Shape::rect(or[0], or[1], or[2], or[3], bh / 2.0, [1.0, 1.0, 1.0, if oh { 0.2 } else { 0.1 } * a]));
+        f.scene.shape(Shape::stroke(or[0], or[1], or[2], or[3], bh / 2.0, 1.0, with_a(WHITE, 0.3 * a)));
+        f.icon(ic::PLAY, bx_o + 26.0, by + bh / 2.0, 12.5, with_a(WHITE, 0.95 * a));
+        f.scene.text(Text::new("Play in order", bx_o + 42.0, by + 9.0, 13.0, with_a(WHITE, 0.95 * a)).weight(650));
+        if input.clicked(sr) {
+            self.pl_play(f, cur, true);
+        }
+        if input.clicked(or) {
+            self.pl_play(f, cur, false);
         }
     }
 
