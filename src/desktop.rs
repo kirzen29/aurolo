@@ -115,8 +115,8 @@ fn is_aumid(s: &str) -> bool {
         && s.chars().all(|c| c.is_ascii_alphanumeric() || ".!_-".contains(c))
 }
 
-/// Target exe + arguments of a .lnk file.
-fn lnk_target(path: &str) -> (String, String) {
+/// Target exe, arguments and icon file of a .lnk file.
+fn lnk_info(path: &str) -> (String, String, String) {
     com_init();
     unsafe {
         let Ok(link) = CoCreateInstance::<_, IShellLinkW>(&ShellLink, None, CLSCTX_INPROC_SERVER) else {
@@ -133,8 +133,37 @@ fn lnk_target(path: &str) -> (String, String) {
         let mut abuf = [0u16; 1024];
         let _ = link.GetArguments(&mut abuf);
         let n = abuf.iter().position(|&c| c == 0).unwrap_or(0);
-        (target, String::from_utf16_lossy(&abuf[..n]))
+        let args = String::from_utf16_lossy(&abuf[..n]);
+        let mut ibuf = [0u16; 520];
+        let mut idx = 0i32;
+        let _ = link.GetIconLocation(&mut ibuf, &mut idx);
+        let n = ibuf.iter().position(|&c| c == 0).unwrap_or(0);
+        let icon = String::from_utf16_lossy(&ibuf[..n]);
+        (target, args, expand_env(&icon))
     }
+}
+
+/// Expand %VARS% in a path (shortcut icon locations often use them).
+fn expand_env(s: &str) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(i) = rest.find('%') {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 1..];
+        match after.find('%') {
+            Some(j) => {
+                let name = &after[..j];
+                out.push_str(&std::env::var(name).unwrap_or_else(|_| format!("%{name}%")));
+                rest = &after[j + 1..];
+            }
+            None => {
+                out.push_str(&rest[i..]);
+                rest = "";
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 fn display_name(parsing: &str) -> Option<String> {
@@ -181,7 +210,19 @@ pub fn taskbar_pins(blob: &[u8]) -> Vec<Pin> {
     for t in order {
         if let Some(f) = t.strip_prefix("lnk:") {
             let path = dir.join(f).to_string_lossy().to_string();
-            let (target, args) = lnk_target(&path);
+            let (target, args, icon_file) = lnk_info(&path);
+            // the app was uninstalled but its pin stayed behind: nothing to launch, and
+            // Windows can only draw a blank page for it
+            if !target.is_empty() && !std::path::Path::new(&target).exists() {
+                continue;
+            }
+            // the shortcut's own icon file is gone (e.g. a cleaned-up installer cache):
+            // use the app's icon instead of the blank page
+            let icon_src = if !icon_file.is_empty() && !std::path::Path::new(&icon_file).exists() && !target.is_empty() {
+                target.clone()
+            } else {
+                path.clone()
+            };
             let name = f.trim_end_matches(".lnk").trim_end_matches(".LNK").to_string();
             // Squirrel apps (Discord, …) launch "Update.exe --processStart App.exe"
             let stem = if let Some(i) = args.find("--processStart") {
@@ -197,7 +238,7 @@ pub fn taskbar_pins(blob: &[u8]) -> Vec<Pin> {
                 key: path.to_lowercase(),
                 name,
                 launch: path.clone(),
-                icon_src: path,
+                icon_src,
                 matcher: Match::Stem(stem),
                 from_windows: true,
             });
